@@ -39,7 +39,7 @@ The FSS kernels build on Sigma (EzPC/GPU-MPC, commit `f24bf3e022dde3493cf0ffe3eb
 | Table 2, Tier II rows | `scripts/tier2_r40more_888.sh` | Keel without the gate (no `--filter`) |
 | Table 3 (end-to-end 2PC) | `scripts/chain_1k_acc.sh` → `scripts/e2e_gen1k_acc.sh` | 2PC run, its FP64 twin, evaluation and judging |
 | Table 4, Figure 4 (Lisa, Safe LoRA, Booster) | `scripts/phase23_n1000.py` | `safetune/e2.py --lisa`, `safetune/safelora3.py`, `safetune/booster_align.py` |
-| Table 5 (cost of one step) | `scripts/cost/run_cost3.sh` | variants `keel` / `crypten` (`NATIVE_ALL=1`) / `veiltune` (`NOFSS=1`) |
+| Table 5 (cost of one step) | `scripts/cost/run_all3.sh` → `scripts/cost/run_cost3.sh` | variants `keel` / `crypten` (`NATIVE_ALL=1`) / `veiltune` (`NOFSS=1`) |
 | Figure 5 (communication per operation) | `scripts/cost/run_prof21.sh`, `accel/prof21.py` | |
 | Figure 6, Table 6 (ablation, probe-aware attack, ratio and k sweeps) | `scripts/prest_n1000.py`, `scripts/x7b_n1000.sh` | |
 | Harmful score (Beaver-Dam-7B) | `safetune/judge.py` | |
@@ -49,5 +49,5 @@ The FSS kernels build on Sigma (EzPC/GPU-MPC, commit `f24bf3e022dde3493cf0ffe3eb
 
 - `mpc_train.py` lines 189–207 are **instrumentation only**: they open the keep bits, the guard bits and the adapter to log the agreement with the plaintext probe and the training loss. They are not part of the protocol and are not counted in the reported cost.
 - As in Sigma's benchmarks, both parties derive their FSS keys from a shared seed and the online phase is reported (Sec. 6.1).
-- Cost measurements call `accel/mpc/mpc_train_cost.py`, which is `accel/mpc/mpc_train.py` plus one flag `--only_step k` that runs only the k-th step of the schedule (`if a.only_step: SCH=[SCH[a.only_step-1]]`).
+- Cost measurements call `accel/mpc/mpc_train_cost.py` (and `fullfss/mpc/mpc_train_cost.py` for the earlier protocol), which is `mpc_train.py` plus one flag `--only_step k` that runs only the batch of the k-th step of the schedule from the initial adapter (lines 15 and 129). `scripts/cost/run_all3.sh` runs all models, schemes and networks of Table 5.
 - Other files in `safetune/`, `fullfss/`, `zo-lora/` and `accel/` (for example `dbg_*`, `test_*`, `e2_v1.py`, `fssfull2.py`, `*_emu.py`) are development and diagnosis scripts; the files listed above are the ones used for the paper.

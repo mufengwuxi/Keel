@@ -1,5 +1,5 @@
 #!/bin/bash
-# Per-component profile of step 21 (same inputs, flags and code as run_cost3.sh, local network only), wrapped by accel/prof21.py.
+# Per-component profile of step 21 (same inputs, flags and code as accel/cost3/run_cost3.sh, local network only), wrapped by ../prof21.py.
 set -u; A=/root/autodl-tmp; R=$A/accel/prof21; R2=$A/accel/cost2
 cd $A/safetune/mpc; export HF_HOME=/root/hf HF_HUB_OFFLINE=1 LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6 SIGMA_COMMBUF_MB=512 FSS_KEYBUF_GB=8 RS_KMAX=24
 p=43910
