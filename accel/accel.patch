@@ -1,0 +1,326 @@
+--- fullfss/src/fss_full.cu	2026-11-11 17:59:17.129743095 +0800
++++ accel/src/fss_full4.cu	2026-11-14 16:27:46.658395991 +0800
+@@ -246,6 +246,123 @@
+     return 0;
+ }
+ 
++
++// ---------------- wide-row softmax numerator (cross-entropy over the vocabulary) ----------------
++// e = exp(x - rowmax(x)) for x of shape R x V with V = nb * B (B a power of two, nb arbitrary). The row maximum is
++// taken in two levels in the masked domain, B-wide blocks first, then the nb block maxima of each row (padded with a
++// public low value to a power of two); every comparison runs on real entries instead of a row padded to 2^ceil(log V).
++// Same building blocks as fss_nexp (Sigma's log-round maxpool and two-LUT nExp), same input/output convention.
++static MaxpoolParams rowParams(int H, int W, int bw, int bin)
++{
++    MaxpoolParams p; p.bw = bw; p.bin = bin; p.scale = 12; p.scaleDiv = 0; p.bwBackprop = 0;
++    p.N = 1; p.imgH = H; p.imgW = W; p.C = 1; p.FH = 1; p.FW = W; p.strideH = 1; p.strideW = W;
++    p.zPadHLeft = p.zPadHRight = p.zPadWLeft = p.zPadWRight = 0; p.H = H; p.W = 1; p.isLowerTriangular = false;
++    return p;
++}
++__global__ void padBlocks(int R, int nb, int nbp, const u64 *in, u64 *out, u64 padv)
++{
++    int k = blockIdx.x * blockDim.x + threadIdx.x;
++    if (k < R * nbp) { int i = k / nbp, j = k % nbp; out[k] = j < nb ? in[(size_t)i * nb + j] : padv; }
++}
++extern "C" int fss_nexp_wide(const T *d_xshare, T *d_eout, int R, int V, int B, int bin)
++{
++    checkCudaErrors(cudaDeviceSynchronize());
++    auto t0 = std::chrono::high_resolution_clock::now();
++    assert(V % B == 0 && (B & (B - 1)) == 0);
++    int nb = V / B, nbp = 1; while (nbp < nb) nbp <<= 1; if (nbp < 2) nbp = 2;
++    int reducedBw = bin + 2; size_t N = (size_t)R * V;
++    MaxpoolParams p1 = rowParams(R * nb, B, reducedBw, bin + 1);
++    MaxpoolParams p2 = rowParams(R, nbp, reducedBw, bin + 1);
++    MaxpoolParams p3 = rowParams(R, V, reducedBw, bin + 1);
++    const u64 PADV = u64(-(long long)(1800LL << 12)) & ((1ULL << reducedBw) - 1);
++    // ---------------- simulated dealer
++    T *d_r = randomGEOnGpu<T>(N, BW), *d_r0 = randomGEOnGpu<T>(N, BW);
++    u8 *cur = KEYBUF;
++    T *d_m1 = gpuKeygenMaxpool(&cur, PARTY, p1, d_r, &G, true);
++    T *d_m1p = (T *)gpuMalloc((size_t)R * nbp * sizeof(T));
++    padBlocks<<<(R * nbp - 1) / 256 + 1, 256>>>(R, nb, nbp, d_m1, d_m1p, 0);            // pads are public: mask 0
++    T *d_m2 = gpuKeygenMaxpool(&cur, PARTY, p2, d_m1p, &G, true);
++    T *d_X1Mask = windowFunc<T, xPlusM<u64(-1), u64(1)>>(PARTY, p3, d_r, d_m2);
++    T *d_eMask = gpuKeygenNExp(&cur, PARTY, BW, reducedBw, SCALE, (int)N, d_X1Mask, &G);
++    T *d_e0 = randomGEOnGpu<T>(N, BW);
++    for (T *q : {d_m1, d_m1p, d_m2, d_X1Mask}) gpuFree(q);
++    KEYBYTES = (u64)(cur - KEYBUF); assert(KEYBYTES < KEYCAP);
++    checkCudaErrors(cudaDeviceSynchronize());
++    auto t1 = std::chrono::high_resolution_clock::now();
++    u8 *kp = KEYBUF;
++    auto k1 = readGPUMaxpoolKey<T>(p1, &kp);
++    auto k2 = readGPUMaxpoolKey<T>(p2, &kp);
++    auto nk = readGPUNExpKey<T>(&kp);
++    // ---------------- online
++    Stats s;
++    T *d_X = (T *)gpuMalloc(N * sizeof(T));
++    gpuLinearComb(BW, (int)N, d_X, T(1), (T *)d_xshare, T(1), PARTY == SERVER0 ? d_r0 : d_r);
++    if (PARTY == SERVER1) gpuLinearComb(BW, (int)N, d_X, T(1), d_X, -T(1), d_r0);
++    PEER->reconstructInPlace(d_X, BW, (int)N, &s);
++    T *d_M1 = gpuMaxpool(PEER, PARTY, p1, k1, d_X, &G, &s);
++    T *d_M1p = (T *)gpuMalloc((size_t)R * nbp * sizeof(T));
++    padBlocks<<<(R * nbp - 1) / 256 + 1, 256>>>(R, nb, nbp, d_M1, d_M1p, PADV);
++    T *d_M2 = gpuMaxpool(PEER, PARTY, p2, k2, d_M1p, &G, &s);
++    T *d_X1 = windowFunc<T, xPlusM<u64(-1), u64(1)>>(PARTY, p3, d_X, d_M2);
++    auto d_E = gpuNExp(PEER, PARTY, BW, reducedBw, SCALE, (int)N, nk, d_X1, TAB_NMSB, TAB_NLSB, &G, &s);
++    if (PARTY == SERVER0) gpuLinearComb(BW, (int)N, d_eout, T(1), d_E, -T(1), d_e0);
++    else gpuLinearComb(BW, (int)N, d_eout, T(1), d_e0, -T(1), d_eMask);
++    checkCudaErrors(cudaDeviceSynchronize());
++    auto t2 = std::chrono::high_resolution_clock::now();
++    for (T *q : {d_r, d_r0, d_eMask, d_e0, d_X, d_M1, d_M1p, d_M2, d_X1, d_E}) gpuFree(q);
++    T_KEYGEN += std::chrono::duration<double>(t1 - t0).count();
++    T_ONLINE += std::chrono::duration<double>(t2 - t1).count();
++    return 0;
++}
++
++
++// ---------------- table lookup on a small secret index (Sigma DPF-LUT), for octave-indexed rsqrt / reciprocal --------
++// idx_share: additive shares of an index in [0, 2^bin) (only the low bin bits of each share are used: the caller's
++// shares are exact modulo 2^bin); h_tab: public table of 2^bin ring values. out: additive shares of tab[idx] mod 2^64.
++__global__ void lutOpen(int party, int N, int bin, const u64 *idx, const u16 *r, const u16 *r0, u16 *X)
++{
++    int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < N)
++    {
++        u64 m = (1ULL << bin) - 1;
++        u64 rp = party == SERVER0 ? u64(r0[i]) : u64(r[i]) - u64(r0[i]);
++        X[i] = u16((idx[i] + rp) & m);
++    }
++}
++extern "C" int fss_lut(const T *d_idxshare, T *d_out, int N, const T *h_tab, int bin)
++{
++    checkCudaErrors(cudaDeviceSynchronize());
++    auto t0 = std::chrono::high_resolution_clock::now();
++    assert(bin >= 8 && bin <= 16);
++    // ---------------- simulated dealer
++    u16 *d_r = randomGEOnGpu<u16>(N, bin), *d_r0 = randomGEOnGpu<u16>(N, bin);
++    u8 *cur = KEYBUF;
++    T *d_lutMask = gpuKeyGenLUT<u16, T>(&cur, PARTY, bin, BW, N, d_r, &G);
++    T *d_m0 = randomGEOnGpu<T>(N, BW);
++    KEYBYTES = (u64)(cur - KEYBUF); assert(KEYBYTES < KEYCAP);
++    checkCudaErrors(cudaDeviceSynchronize());
++    auto t1 = std::chrono::high_resolution_clock::now();
++    u8 *kp = KEYBUF;
++    auto lk = readGPULUTKey<T>(&kp);
++    T *d_tab = (T *)gpuMalloc(((size_t)1 << bin) * sizeof(T));
++    checkCudaErrors(cudaMemcpy(d_tab, h_tab, ((size_t)1 << bin) * sizeof(T), cudaMemcpyHostToDevice));
++    // ---------------- online
++    Stats s;
++    u16 *d_X = (u16 *)gpuMalloc(N * sizeof(u16));
++    lutOpen<<<(N - 1) / 256 + 1, 256>>>(PARTY, N, bin, d_idxshare, d_r, d_r0, d_X);
++    PEER->reconstructInPlace(d_X, bin, N, &s);
++    T *d_y = gpuDpfLUT<u16, T>(lk, PEER, PARTY, d_X, d_tab, &G, &s, false);       // shares of tab[idx] + lutMask
++    if (PARTY == SERVER0) gpuLinearComb(BW, N, d_out, T(1), d_y, -T(1), d_m0);
++    else { gpuLinearComb(BW, N, d_out, T(1), d_y, -T(1), d_lutMask); gpuLinearComb(BW, N, d_out, T(1), d_out, T(1), d_m0); }
++    checkCudaErrors(cudaDeviceSynchronize());
++    auto t2 = std::chrono::high_resolution_clock::now();
++    gpuFree(d_r); gpuFree(d_r0); gpuFree(d_X);
++    for (T *q : {d_lutMask, d_m0, d_tab, d_y}) gpuFree(q);
++    T_KEYGEN += std::chrono::duration<double>(t1 - t0).count();
++    T_ONLINE += std::chrono::duration<double>(t2 - t1).count();
++    return 0;
++}
++
+ extern "C" void fss_stats(double *out)   // bytes sent by this party, keygen s, online s, last key bytes, bytes received
+ {
+     out[0] = double(PEER->bytesSent()); out[1] = T_KEYGEN; out[2] = T_ONLINE; out[3] = double(KEYBYTES); out[4] = double(PEER->bytesReceived());
+--- fullfss/fssfull3.py	2026-11-11 18:15:55.351960494 +0800
++++ accel/fssfull4.py	2026-11-14 16:29:36.262625448 +0800
+@@ -5,10 +5,12 @@
+ _LIB = None
+ def init(party, port, scale, addr='127.0.0.1', keybuf_gb=None):
+     global _LIB
+-    _LIB = ctypes.CDLL(os.environ.get('FSS_LIB', '/root/autodl-tmp/fullfss/src/libfss_full3.so'))
++    _LIB = ctypes.CDLL(os.environ.get('FSS_LIB', '/root/autodl-tmp/accel/src/libfss_full4_sm120.so'))
+     _LIB.fss_init.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+     _LIB.fss_silu.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+     _LIB.fss_nexp.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
++    _LIB.fss_nexp_wide.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
++    _LIB.fss_lut.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+     _LIB.fss_cmp.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+     _LIB.sigma_netem_stats.argtypes = [ctypes.POINTER(ctypes.c_double)]
+     _LIB.fss_stats.argtypes = [ctypes.POINTER(ctypes.c_double)]
+@@ -42,6 +44,39 @@
+         assert _LIB.fss_nexp(xi.data_ptr(), ei.data_ptr(), 1, xi.shape[0], W, int(bin)) == 0
+         torch.cuda.synchronize(); e[i:i + step] = ei
+     return e[:, :W0].contiguous().view_as(x12)
++def nexp_wide(x12, bin=24, B=128):
++    """shares of x at 12 fractional bits, shape (R, V) -> shares of exp(x - rowmax) at the init scale. V is padded
++    with a public low value to a multiple of B; the row max is taken over B-wide blocks, then over the block maxima."""
++    assert x12.dtype == torch.int64 and x12.is_cuda
++    V0 = x12.shape[-1]; R = x12.numel() // V0; xs = x12.contiguous().view(R, V0)
++    V = ((V0 + B - 1) // B) * B
++    if V != V0:
++        pad = torch.zeros((R, V - V0), dtype=xs.dtype, device=xs.device)
++        if crypten_rank() == 0: pad.fill_(-1800 * (1 << 12))
++        xs = torch.cat([xs, pad], dim=1)
++    e = torch.empty_like(xs)
++    step = max(1, int(os.environ.get('FSS_WIDE_CHUNK', str(1 << 21))) // V)
++    for i in range(0, R, step):
++        xi = xs[i:i + step].contiguous(); ei = torch.empty_like(xi)
++        torch.cuda.synchronize()
++        assert _LIB.fss_nexp_wide(xi.data_ptr(), ei.data_ptr(), xi.shape[0], V, B, int(bin)) == 0
++        torch.cuda.synchronize(); e[i:i + step] = ei
++    return e[:, :V0].contiguous().view_as(x12)
++_TABC = {}
++def lut(idx, tab, bin):
++    """idx: this party's shares (int64, any shape) of an index in [0, 2^bin), exact modulo 2^bin; tab: 2^bin public ring
++    values (python ints mod 2^64). Returns shares (int64, same shape) of tab[idx]."""
++    assert idx.dtype == torch.int64 and idx.is_cuda and len(tab) == 1 << bin
++    key = (id(tab), bin)
++    if key not in _TABC: _TABC[key] = (ctypes.c_uint64 * len(tab))(*tab)
++    xs = idx.contiguous().view(-1); N = xs.numel(); out = torch.empty_like(xs)
++    step = int(os.environ.get('FSS_LUT_CHUNK', str(1 << 22)))
++    for i in range(0, N, step):
++        xi = xs[i:i + step].contiguous(); oi = torch.empty_like(xi)
++        torch.cuda.synchronize()
++        assert _LIB.fss_lut(xi.data_ptr(), oi.data_ptr(), xi.numel(), _TABC[key], int(bin)) == 0
++        torch.cuda.synchronize(); out[i:i + step] = oi
++    return out.view_as(idx)
+ def cmp_lt(xraw, thr_ring, bin=48, outscale=16):
+     """xraw: this party's shares (int64, any shape) of x; thr_ring: list of public thresholds as ring integers at x's
+     scale. Returns shares (int64, [J, *x.shape]) of [x < c_j] encoded at 'outscale' fractional bits."""
+--- fullfss/mpc/qwen_crypten.py	2026-11-12 23:24:28.410466394 +0800
++++ accel/mpc/qwen_crypten.py	2026-11-14 16:29:15.627328673 +0800
+@@ -21,15 +21,17 @@
+ FSS_EXP = os.environ.get('FSS_EXP', '0') == '1'
+ FSS_CMP = os.environ.get('FSS_CMP', '0') == '1'
+ NATIVE_ALL = os.environ.get('NATIVE_ALL', '0') == '1'   # baseline: every nonlinear op by CrypTen's built-in protocols (sigmoid, softmax, inv_sqrt, reciprocal, comparison)   # full-FSS variant: every secure comparison by one DCF (Sigma DReLU, 64-bit domain)   # full-FSS variant: row max + exp of softmax by FSS (Sigma maxpool + nExp)
+-SILU_NATIVE = os.environ.get('SILU_NATIVE', '0') == '1'   # baseline: CrypTen's own sigmoid (exp + reciprocal approximations), SiLU = z*sig(z)
++SILU_NATIVE = os.environ.get('SILU_NATIVE', '0') == '1'
++ACC_CE = os.environ.get('ACC_CE', '0') == '1'     # cross-entropy head: two-level row max over the vocabulary, normaliser and moderation bit applied after the (local) product with E
++ACC_LUT = os.environ.get('ACC_LUT', '0') == '1'   # rsqrt and reciprocal: octave + mantissa index, one DPF table lookup (replaces the Newton iterations)   # baseline: CrypTen's own sigmoid (exp + reciprocal approximations), SiLU = z*sig(z)
+ _FSS_READY = False
+ def fss_ready():
+     global _FSS_READY
+     if not _FSS_READY:
+-        sys.path.insert(0, '/root/autodl-tmp/fullfss'); import fssfull3 as fsslib
++        sys.path.insert(0, '/root/autodl-tmp/accel'); import fssfull4 as fsslib
+         fsslib.init(crypten.communicator.get().get_rank(), int(os.environ.get('FSS_PORT', '42111')), 16)
+         _FSS_READY = True
+-    import fssfull3 as fsslib
++    import fssfull4 as fsslib
+     return fsslib
+ OPS = object.__new__(V.SecureOpsV2)                       # rsqrt_newton / recip_den use no instance state
+ 
+@@ -174,11 +176,30 @@
+             if getattr(self, 'DBG', None) is not None: self.DBG.append(dict(xn=xn.get_plain_text().cpu(), q=q.get_plain_text().cpu(), P=P.get_plain_text().cpu(), x1=x1.get_plain_text().cpu(), gt=gt.get_plain_text().cpu(), act=act.get_plain_text().cpu(), x=x.get_plain_text().cpu()))
+         xs = x.index_select(0, sel)
+         xf, rf = self.rms(xs, self.nf)
+-        p = self.softmax(self._logits(xf))
+-        gl = (p - onehot) * ls
+-        if getattr(self, 'DBG', None) is not None: self.DBG.append(dict(p=p.get_plain_text().cpu(), xf=xf.get_plain_text().cpu()))
+-        if keep is not None: gl = gl * keep                    # oblivious per-sample moderation
+-        gx_sel = self.rms_bwd(self._back_E(gl), self.nf, rf)
++        if ACC_CE and getattr(self, 'DBG', None) is None:
++            # dL/dxf = (p - y) E with p = e / sum(e): the normaliser is a per-row scalar and E is public, so
++            # (p - y) E = r * (e E) - (y E) with r = 1/sum(e); e E and y E are local products, and r and the moderation
++            # bit multiply n_sel x D values instead of n_sel x |V| (the same function, fewer and smaller products)
++            from crypten.cuda import CUDALongTensor
++            lg = self._logits(xf); s12 = lg * (1.0 / 16)
++            sh = s12._tensor.share; raw_ = getattr(sh, '_tensor', sh)
++            ev = fss_ready().nexp_wide(raw_, 24)
++            e = lg.clone(); e._tensor.share = CUDALongTensor(ev) if isinstance(sh, CUDALongTensor) else ev
++            r = OPS.recip_den(e.sum(dim=-1, keepdim=True), lg.shape[-1])
++            eE, yE = self._back_E(e), self._back_E(onehot)
++            if keep is not None:
++                rk = crypten.stack([r, keep.expand(r.shape)]) * keep             # [r * keep, keep]
++                pr = crypten.stack([eE, yE]) * rk.expand(2, *eE.shape)
++                gE = (pr[0] - pr[1]) * ls
++            else:
++                gE = (eE * r - yE) * ls
++            gx_sel = self.rms_bwd(gE, self.nf, rf)
++        else:
++            p = self.softmax(self._logits(xf))
++            gl = (p - onehot) * ls
++            if getattr(self, 'DBG', None) is not None: self.DBG.append(dict(p=p.get_plain_text().cpu(), xf=xf.get_plain_text().cpu()))
++            if keep is not None: gl = gl * keep                    # oblivious per-sample moderation
++            gx_sel = self.rms_bwd(self._back_E(gl), self.nf, rf)
+         gx = crypten.cryptensor(torch.zeros(T, self.D, device=self.dev))
+         gx = gx + gx_sel.t().matmul(torch.nn.functional.one_hot(sel, T).double().to(self.dev)).t()   # public scatter
+         grads = [None] * len(self.W)
+@@ -235,3 +256,43 @@
+     if 'rsqrt' in _NOPS: V.SecureOpsV2.rsqrt_newton = lambda self, v: v.inv_sqrt()
+     if 'recip' in _NOPS: V.SecureOpsV2.recip_den = lambda self, x, tmax: x.reciprocal()
+     if 'cmp' in _NOPS: LP.ltz_lowprec = lambda x, t, L: (x < 0).to(V.ARITH)               # CrypTen comparison (same as _gate)
++
++
++# ---------- accelerated rsqrt / reciprocal: octave from the DCF ladder, mantissa from one product, one DPF table lookup ----------
++# v in octave o (2^(e_o - 1) <= v < 2^e_o, e_o = K0 + o, o = number of ladder thresholds <= v) is written as u 2^e_o with
++# u in [1/2, 1); the index o 2^MB + floor(2^(MB+1) u) addresses a public table of f at the cell midpoints. The index is
++# a linear function of shares (the octave count) plus a local truncation of the shares of u, exact modulo 2^LUT_BIN up
++# to one unit of the last mantissa bit, and consecutive octaves are contiguous in the table, so that unit error moves to
++# the neighbouring cell. The Newton iterations and the final octave selection of the ladder versions are removed.
++LUT_MB = int(os.environ.get('LUT_MB', '8')); LUT_BIN = int(os.environ.get('LUT_BIN', '14'))
++_TABS = {}
++def _lut_table(kind, K0):
++    key = (kind, K0, LUT_MB, LUT_BIN)
++    if key not in _TABS:
++        N = 1 << LUT_BIN; idx = torch.arange(N, dtype=torch.float64)
++        o = torch.clamp(torch.floor(idx / 2 ** LUT_MB) - 1, min=0)
++        u = (idx - o * 2 ** LUT_MB + 0.5) / 2 ** (LUT_MB + 1)
++        v = u * torch.pow(2.0, K0 + o)
++        f = v.rsqrt() if kind == 'rsqrt' else 1.0 / v
++        q = torch.round(f * 65536).clamp(max=2.0 ** 62).to(torch.int64)
++        _TABS[key] = [int(x) % (1 << 64) for x in q.tolist()]
++    return _TABS[key]
++def _lut_eval(v, K, kind):
++    from crypten.cuda import CUDALongTensor
++    g = V.cmp_lt_batch(v, [2.0 ** k for k in K])                     # g_j = [v < 2^K_j]
++    sel = [g[0]] + [g[j] - g[j - 1] for j in range(1, len(K))] + [neg1p(g[len(K) - 1])]
++    exps = K + [K[-1] + 1]
++    S = crypten.stack(sel); U = crypten.stack([V.shift(v, -e) for e in exps])
++    u = (S * U).sum(dim=0)                                            # v 2^-e_o, in [1/2, 1) (in [0, 1) for o = 0)
++    o = neg1p(g).sum(dim=0)                                           # octave count, integer shares
++    gs = o._tensor.share; graw = getattr(gs, '_tensor', gs)
++    us = u._tensor.share; uraw = getattr(us, '_tensor', us)
++    assert u._tensor.encoder.scale == 65536 and o._tensor.encoder.scale == 1
++    idx = (graw << LUT_MB) + (uraw >> (16 - LUT_MB - 1))             # shares of the index, exact mod 2^LUT_BIN up to -1
++    y = fss_ready().lut(idx, _lut_table(kind, K[0]), LUT_BIN)
++    out = u.clone(); out._tensor.share = CUDALongTensor(y) if isinstance(us, CUDALongTensor) else y
++    return out
++if ACC_LUT:
++    import math as _m
++    V.SecureOpsV2.rsqrt_newton = lambda self, v: _lut_eval(v, list(V.RS_K), 'rsqrt')
++    V.SecureOpsV2.recip_den = lambda self, x, tmax: _lut_eval(x, list(range(1, int(_m.ceil(_m.log2(max(tmax, 2)))) + 1)), 'recip')
+--- fullfss/mpc/mpc_train.py	2026-11-13 01:15:29.361710979 +0800
++++ accel/mpc/mpc_train.py	2026-11-14 16:29:15.627328673 +0800
+@@ -24,7 +24,7 @@
+ ap.add_argument('--resume', action='store_true', help='mpc mode: continue from the shares saved by --stop_after')
+ a = ap.parse_args()
+ os.environ['RS_KMAX'] = str(a.rs_kmax)
+-sys.path.insert(0, '/root/autodl-tmp/safetune/mpc'); sys.path.insert(0, '/root/autodl-tmp/zo-lora'); sys.path.insert(0, '/root/autodl-tmp/fullfss/mpc')  # full-FSS variant: qwen_crypten from fullfss/mpc
++sys.path.insert(0, '/root/autodl-tmp/safetune/mpc'); sys.path.insert(0, '/root/autodl-tmp/zo-lora'); sys.path.insert(0, '/root/autodl-tmp/accel/mpc')  # accelerated copy (ACC_CE / ACC_LUT); full-FSS variant: qwen_crypten from fullfss/mpc
+ B1, B2 = 0.9, 0.999
+ 
+ def init_theta(nL, seed, D=1536, DKV=256):
+--- fullfss/bench/prof3.py	2026-11-12 10:29:44.489044591 +0800
++++ accel/prof5.py	2026-11-14 16:46:32.066746038 +0800
+@@ -7,9 +7,9 @@
+ (linear layers, Beaver products, LoRA, backward matmuls, sharing of inputs) is the step total from the training log
+ minus their sum.  usage: python t37_netem.py prof3.py OUT mpc_train.py args...   -> OUT.rank{0,1}.json"""
+ import sys, os, json, runpy, time, torch
+-sys.path.insert(0, '/root/autodl-tmp/safetune/mpc'); sys.path.insert(0, '/root/autodl-tmp/zo-lora'); sys.path.insert(0, '/root/autodl-tmp/fullfss/mpc')
++sys.path.insert(0, '/root/autodl-tmp/safetune/mpc'); sys.path.insert(0, '/root/autodl-tmp/zo-lora'); sys.path.insert(0, '/root/autodl-tmp/accel/mpc')
+ import crypten, qwen_crypten as QC, gpu_crypten_v2 as V
+-assert QC.__file__.startswith('/root/autodl-tmp/fullfss/mpc'), QC.__file__
++assert QC.__file__.startswith('/root/autodl-tmp/accel/mpc'), QC.__file__
+ OUT = sys.argv[1]; ACC = {}; DEPTH = [0]; PHASE = ['sample']; LAST = [0.0]
+ def snap():
+     s = dict(crypten.communicator.get().get_communication_stats())
+@@ -45,5 +45,15 @@
+     PHASE[0] = 'adam'; return 'adam'
+ V.SecureOpsV2.rsqrt_newton = wrap('adam', V.SecureOpsV2.rsqrt_newton, label=rs_label)   # reaches depth 0 only in Adam
+ V.cmp_lt_batch = wrap('cmp', V.cmp_lt_batch, label=lambda a, k: 'guard' if PHASE[0] == 'sample' else 'adam')
++M = crypten.mpc.MPCTensor
++def _lab(kind):
++    def f(a, k):
++        x, y = a[0], a[1] if len(a) > 1 else None
++        sec = isinstance(y, M)
++        return f'{kind}_{"ss" if sec else "sp"}'
++    return f
++for nm in ('mul', '__mul__', 'matmul'):
++    if hasattr(M, nm): setattr(M, nm, wrap(nm, getattr(M, nm), label=_lab('matmul' if nm == 'matmul' else 'mul')))
++S._logits = wrap('logits', S._logits); S._back_E = wrap('backE', S._back_E)
+ sys.argv = sys.argv[2:]
+ runpy.run_path(sys.argv[0], run_name='__main__')
